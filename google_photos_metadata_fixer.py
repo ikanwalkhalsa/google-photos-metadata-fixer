@@ -5,13 +5,15 @@ import glob
 import json
 import sys
 import os
+import tarfile
+from PIL import Image  # Assuming you're using Pillow for handling images
 
 source_folder = sys.argv[1] if len(sys.argv)>1 else os.environ.get('HOME')+'/Downloads'
 destination_folder = source_folder + f'/Output-{datetime.datetime.now().strftime("%Y%m%dT%H%M%S")}'
 
 intermediate_folder_name = 'Takeout'
-intermediate_folder_path = source_folder + f'/Takeout'
-zip_pattern = '/takeout-*.zip'
+intermediate_folder_path = os.path.join('.', intermediate_folder_name)
+zip_pattern = '/takeout-*.*'
 folder_pattern = '/takeout-*/Takeout/*/*'
 all_rec_pattern = '/takeout-*/Takeout/*/*/**'
 
@@ -21,14 +23,18 @@ def print_bar(i:int, l:int, n_bars=50)->None:
     bar = '|'*n_pipes + '-'*(n_bars-n_pipes)
     print('\t', bar, f'({i}/{l})')
 
-def unzip_files(all_zip_files:list) -> None:
+def unzip_files(all_zip_files: list) -> None:
     print()
     for i, zip_file in enumerate(all_zip_files):
         if os.path.exists(zip_file[:-4]):
             continue
         print_bar(i+1, len(all_zip_files))
-        with zipfile.ZipFile(zip_file, "r") as fl:
-            fl.extractall(zip_file[:-4])
+        if zip_file.endswith('.zip'):
+            with zipfile.ZipFile(zip_file, "r") as fl:
+                fl.extractall(zip_file[:-4])
+        elif zip_file.endswith('.tgz'):
+            with tarfile.open(zip_file, 'r') as fl:
+                fl.extractall(zip_file[:-4])
 
 def create_intermediate_locations(locations:list)->None:
     if not os.path.exists(intermediate_folder_path):
@@ -55,15 +61,17 @@ def move_files_to_intermediate_locations(all_files:str):
             shutil.copy2(fl, file_intermediate_loc)
             os.remove(fl)
 
-def get_json_name(fl:str):
+def sanitize_filename(filename):
+    # Remove or replace problematic characters 
+    return filename.replace('(', '').replace(')', '').replace(',', '')
+
+def get_json_name(fl: str):
     fl_1 = fl[:47] if fl.startswith('/') else fl[:46]
     jsn = f'{fl_1}.json'
-    if '(' in fl:
+    if '(' in fl and ')' in fl:
         s, e = fl.index('('), fl.index(')')
-        if fl == fl_1:
-            jsn = f'{fl[:s]+fl[e+1:]+fl[s:e+1]}.json'
-        else:
-            jsn = f'{fl_1+fl[s:e+1]}.json'
+        sanitized_filename = sanitize_filename(fl[s:e+1])
+        jsn = f'{fl_1 + sanitized_filename}.json'
     return jsn
 
 def create_file_metadata_pairs(intermediate_locations:list) -> tuple:
@@ -91,12 +99,29 @@ def search_metadata_global(remaining_files:list, all_json_files:list) -> tuple:
         jsn = get_json_name(fl_name)
         try:
             jsn_idx = json_file_names.index(jsn)
-            valid_pairs.append(fl, all_json_files[jsn_idx])
+            if jsn_idx is not None and fl == all_json_files[jsn_idx]:  
+                valid_pairs.append((fl, all_json_files[jsn_idx]))
         except ValueError:
             failed.append(fl)
     return valid_pairs, failed
 
-def merge_file_metadata(file_metadata_pair:list) -> None:
+def set_default_metadata(metadata):
+    # Set default values for missing metadata fields
+    if "dateTaken" not in metadata:
+        try:
+            with Image.open(fl) as img:
+                exif_data = img._getexif()
+                if exif_data is not None and 36867 in exif_data:  # GPSInfo IFD Pointer (0x927C)
+                    dateTaken = exif_data[36867]
+                    metadata["dateTaken"] = dateTaken
+        except Exception as e:
+            print(f"Error extracting EXIF data for {fl}: {e}")
+    if "location" not in metadata:
+        # Set default location or leave it empty based on your requirements
+        metadata["location"] = ""
+    return metadata
+
+def merge_file_metadata(file_metadata_pair: list) -> None:
     if not os.path.exists(destination_folder):
         os.mkdir(destination_folder)
 
@@ -106,17 +131,22 @@ def merge_file_metadata(file_metadata_pair:list) -> None:
         destination_file_path = f'{destination_folder}/{file_name}'
         if os.path.exists(destination_file_path):
             continue
-        with open(md) as json_file:
-            json_md = json.load(json_file)
-        create_time = int(json_md.get('photoTakenTime',{}).get('timestamp', '0'))
-        if not create_time:
-            create_time = int(json_md.get('creationTime',{}).get('timestamp', '0'))
-        if create_time:
-            print_bar(i+1, len(file_metadata_pair))
-            shutil.copy2(fl, destination_file_path)
-            os.utime(destination_file_path, (create_time, create_time))
-            os.remove(fl)
-            os.remove(md)
+        try:
+            with open(md) as json_file:
+                json_md = json.load(json_file)
+            create_time = int(json_md.get('photoTakenTime', {}).get('timestamp', '0'))
+            if not create_time:
+                create_time = int(json_md.get('creationTime', {}).get('timestamp', '0'))
+            if create_time:
+                print_bar(i+1, len(file_metadata_pair))
+                shutil.copy2(fl, destination_file_path)
+                os.utime(destination_file_path, (create_time, create_time))
+                os.remove(fl)
+                os.remove(md)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"An error occurred while processing {md}: {e}")
 
 def handle_remaining_files(remaining_files:list) -> None:
     fail_path = destination_folder+'/FAILED'
@@ -139,11 +169,24 @@ def clean_dir()->None:
     print_bar(len(all_zip_folders)+1, len(all_zip_folders)+1)
     shutil.rmtree(intermediate_folder_path, ignore_errors=True)
 
-def main()->None:
+def main() -> None:
     print('\nFixing Google Takeout MetaData : ', source_folder)
-    all_zip_files = glob.glob(source_folder+zip_pattern)
-    print('Found',len(all_zip_files), 'zip files, Unzipping...')
-    unzip_files(all_zip_files)
+    takeout_exists = os.path.exists(intermediate_folder_path)
+    if not takeout_exists:
+        # List all files in the source folder and filter by desired patterns
+        all_zip_files = []
+        for root, dirs, files in os.walk(source_folder):
+            for file in files:
+                if file.startswith('takeout-') and (file.endswith('.zip') or file.endswith('.tgz')):
+                    all_zip_files.append(os.path.join(root, file))
+        
+        print(f"Found {len(all_zip_files)} zip/tgz files, unpacking...")
+        if len(all_zip_files):
+            unzip_files(all_zip_files)
+        else:
+            print("No zip/tgz files found. Skipping unpacking.")
+    else:
+        print(f"Takeout folder already exists at {intermediate_folder_path}. Skipping unpacking.")
 
     print('Creating Intermediate Locations...')
     required_locations = glob.glob(source_folder+folder_pattern)
@@ -167,8 +210,9 @@ def main()->None:
     if len(remaining_files):
         handle_remaining_files(remaining_files)
 
-    print('Cleaning Directories...')
-    clean_dir()
+    if not takeout_exists:
+        print('Cleaning Directories...')
+        clean_dir()
     
     print('\nAll Files (MetaData+File) : ', len(all_files))
     print('JSON Files                : ', len(all_json_files))
